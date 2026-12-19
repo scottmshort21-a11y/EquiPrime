@@ -1,0 +1,39 @@
+name: Independent review evidence
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, edited]
+  pull_request_review:
+    types: [submitted, dismissed]
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Pull request number to recheck
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  evidence:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check plan, current Codex review and open threads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number || inputs.number }}
+        run: |
+          set -euo pipefail
+          [[ "$NUMBER" =~ ^[0-9]+$ ]]
+          repo="$GITHUB_REPOSITORY"
+          gh api "repos/$repo/pulls/$NUMBER" > pr.json
+          head=$(jq -r .head.sha pr.json)
+          jq -r '.body // ""' pr.json > body
+          for field in Plan Risks Tests; do
+            grep -Eiq "^$field: +[[:alnum:]].{8,}" body || { echo "Missing $field evidence"; exit 1; }
+          done
+          gh api --paginate "repos/$repo/issues/$NUMBER/comments?per_page=100" | jq -s -e --arg h "$head" '
+            add | map(select(.user.login=="chatgpt-codex-connector[bot]") | .body |
+              capture("<!-- codex-review-state:v1 (?<data>[^\\n]+) -->") | .data | fromjson | .code_review)
+              | any(.commit_sha==$h and .status=="completed")' || { echo "Request Codex review of $head and rerun after completion"; exit 1; }
+          gh api graphql --paginate -F owner="${repo%/*}" -F name="${repo#*/}" -F n="$NUMBER" -f query='query($owner:String!,$name:String!,$n:Int!,$endCursor:String){repository(owner:$owner,name:$name){pullRequest(number:$n){reviewThreads(first:100,after:$endCursor){nodes{isResolved} pageInfo{hasNextPage endCursor}}}}}' | jq -se 'length>0 and all(.[].data.repository.pullRequest.reviewThreads.nodes[]; .isResolved)' || { echo "Resolve outstanding review threads with evidence"; exit 1; }
+          test "$(gh api "repos/$repo/pulls/$NUMBER" --jq .head.sha)" = "$head"
